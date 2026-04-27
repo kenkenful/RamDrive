@@ -1,0 +1,46 @@
+[Version]
+Signature="$WINDOWS NT$"
+Class=SCSIAdapter
+ClassGuid={4d36e97b-e325-11ce-bfc1-08002be10318}
+Provider=%ManufacturerName%
+DriverVer=04/26/2026,1.0.0.0
+CatalogFile=RamDrive.cat
+PnpLockDown=1
+
+[Manufacturer]
+%ManufacturerName%=Standard,NTamd64
+
+[Standard.NTamd64]
+%RamDrive.DeviceDesc%=RamDrive_Install, Root\RamDriveMiniport
+
+[SourceDisksNames]
+1 = %DiskName%,,,
+
+[SourceDisksFiles]
+RamDrive.sys = 1
+
+[DestinationDirs]
+RamDrive_CopyFiles=12
+
+[RamDrive_Install.NT]
+CopyFiles=RamDrive_CopyFiles
+
+[RamDrive_CopyFiles]
+RamDrive.sys
+
+[RamDrive_Install.NT.Services]
+AddService=RamDrive,0x00000002,RamDrive_Service_Install
+
+[RamDrive_Service_Install]
+DisplayName=%RamDrive.ServiceDesc%
+ServiceType=1
+StartType=3
+ErrorControl=1
+ServiceBinary=%12%\RamDrive.sys
+LoadOrderGroup=SCSI Miniport
+
+[Strings]
+ManufacturerName="GPT Driver Lab"
+RamDrive.DeviceDesc="GPT RAM Disk Storport Miniport"
+RamDrive.ServiceDesc="GPT RAM Disk Storport Miniport"
+DiskName="RamDrive Installation Disk"
