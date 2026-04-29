@@ -1,0 +1,60 @@
+[Version]
+Signature="$WINDOWS NT$"
+Class=SCSIAdapter
+ClassGuid={4D36E97B-E325-11CE-BFC1-08002BE10318}
+Provider=%ManufacturerName%
+DriverVer=04/29/2026,1.0.0.1
+CatalogFile=VirtualDisk.cat
+DriverPackageDisplayName=%DeviceDesc%
+PnpLockDown=1
+
+[DestinationDirs]
+DefaultDestDir = 13
+DiskCopyFiles = 13
+
+[SourceDisksNames]
+1 = %DiskName%,,,""
+
+[SourceDisksFiles]
+VirtualDisk.sys = 1,,
+
+[Manufacturer]
+%ManufacturerName% = Standard,NTamd64.10.0...16299
+
+[Standard.NTamd64.10.0...16299]
+%DeviceDesc% = DiskInstall, ROOT\VirtualDisk
+
+[DiskInstall.NT]
+CopyFiles = DiskCopyFiles
+
+[DiskInstall.NT.Services]
+AddService = spcrd,0x00000002,VirtualDisk.Service
+
+[DiskInstall.NT.HW]
+AddReg = VirtualDisk_HW_Reg
+
+[VirtualDisk.Service]
+DisplayName    = %ServiceDesc%
+ServiceType    = 1
+StartType      = 3
+ErrorControl   = 1
+ServiceBinary  = %13%\VirtualDisk.sys
+LoadOrderGroup = "SCSI Miniport"
+AddReg         = VirtualDisk_Service_Reg
+
+[VirtualDisk_Service_Reg]
+HKR, Parameters\Device, DiskSize,  0x00010001, 0x00000400
+HKR, Parameters\Device, BlockSize, 0x00010001, 0x00001000
+HKR, Parameters,        BusType,   0x00010001, 0x0000000D
+
+[VirtualDisk_HW_Reg]
+HKR,, FriendlyName,, %DeviceDesc%
+
+[DiskCopyFiles]
+VirtualDisk.sys
+
+[Strings]
+ManufacturerName = "kenkenful"
+DiskName         = "Virtual  Disk"
+DeviceDesc       = "Virtual Disk Device"
+ServiceDesc      = "Virtual Disk Storport Miniport"
