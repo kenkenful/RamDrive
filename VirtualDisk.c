@@ -2,9 +2,10 @@
 
 #define VDISK_REG_DISK_SIZE "DiskSize"
 #define VDISK_REG_BLOCK_SIZE "BlockSize"
+#define VDISK_DBG_PREFIX "VirtualDisk: "
 
-// Minimal REQUEST SENSE(6) CDB layout used to inspect the descriptor-format bit.
-// The WDK headers used by this project do not provide a convenient typed view.
+// ディスクリプタ形式ビットを確認するための、最小限の REQUEST SENSE(6) CDB 定義です。
+// このプロジェクトで使う WDK ヘッダーには扱いやすい型定義がないため、ここで定義します。
 typedef struct _CDB6_REQUEST_SENSE {
     UCHAR OperationCode;
     UCHAR DescFormat : 1;
@@ -19,8 +20,8 @@ VDiskIsSupportedOs(void)
 {
     OSVERSIONINFOW version;
 
-    // The driver relies on the Storport virtual miniport path and SRB helper
-    // routines, so reject operating systems older than Windows 8 early.
+    // このドライバーは Storport の仮想ミニポート経路と SRB ヘルパー関数に依存するため、
+    // Windows 8 より古い OS は早い段階で拒否します。
     RtlZeroMemory(&version, sizeof(version));
     version.dwOSVersionInfoSize = sizeof(version);
     return NT_SUCCESS(RtlGetVersion(&version)) && version.dwMajorVersion >= 8;
@@ -29,8 +30,8 @@ VDiskIsSupportedOs(void)
 static VOID
 VDiskSetSize(PVIRTUAL_DISK_EXTENSION disk, ULONG64 diskBytes, ULONG blockBytes)
 {
-    // Keep all capacity-related fields in sync. SCSI capacity commands expose
-    // the last valid LBA, while internal validation is easier with a block count.
+    // 容量に関係するフィールドをまとめて同期します。SCSI の容量コマンドは最後の有効 LBA を返しますが、
+    // 内部の範囲チェックではブロック数のほうが扱いやすいため、両方を保持します。
     disk->DiskBytes = diskBytes;
     disk->BytesPerBlock = blockBytes;
     disk->BlockCount = diskBytes / blockBytes;
@@ -47,12 +48,15 @@ VDiskLoadRegistry(PVIRTUAL_DISK_EXTENSION disk)
     ULONG blockSize;
 
     VDiskSetSize(disk, VDISK_DEFAULT_DISK_BYTES, VDISK_DEFAULT_BLOCK_SIZE);
+    DbgPrint(VDISK_DBG_PREFIX "VDiskLoadRegistry: default DiskBytes=%I64u BlockSize=%lu\n",
+        disk->DiskBytes, disk->BytesPerBlock);
 
-    // Start with safe defaults, then optionally override them from the driver's
-    // Parameters registry key: DiskSize is in MB and BlockSize is in bytes.
+    // まず安全な既定値を設定し、必要に応じてドライバーの Parameters レジストリキーで上書きします。
+    // DiskSize は MB 単位、BlockSize はバイト単位です。
     bufferSize = sizeof(ULONG);
     buffer = StorPortAllocateRegistryBuffer(disk, &bufferSize);
     if (buffer == NULL) {
+        DbgPrint(VDISK_DBG_PREFIX "VDiskLoadRegistry: StorPortAllocateRegistryBuffer failed\n");
         return;
     }
 
@@ -64,6 +68,10 @@ VDiskLoadRegistry(PVIRTUAL_DISK_EXTENSION disk)
     if (StorPortRegistryRead(disk, (PUCHAR)VDISK_REG_DISK_SIZE, TRUE,
         MINIPORT_REG_DWORD, buffer, &readSize)) {
         StorPortCopyMemory(&diskMb, buffer, sizeof(diskMb));
+        DbgPrint(VDISK_DBG_PREFIX "VDiskLoadRegistry: DiskSize=%lu MB\n", diskMb);
+    }
+    else {
+        DbgPrint(VDISK_DBG_PREFIX "VDiskLoadRegistry: DiskSize not found, using default\n");
     }
 
     RtlZeroMemory(buffer, bufferSize);
@@ -71,17 +79,27 @@ VDiskLoadRegistry(PVIRTUAL_DISK_EXTENSION disk)
     if (StorPortRegistryRead(disk, (PUCHAR)VDISK_REG_BLOCK_SIZE, TRUE,
         MINIPORT_REG_DWORD, buffer, &readSize)) {
         StorPortCopyMemory(&blockSize, buffer, sizeof(blockSize));
+        DbgPrint(VDISK_DBG_PREFIX "VDiskLoadRegistry: BlockSize=%lu bytes\n", blockSize);
+    }
+    else {
+        DbgPrint(VDISK_DBG_PREFIX "VDiskLoadRegistry: BlockSize not found, using default\n");
     }
 
     if (blockSize != 512 && blockSize != 4096) {
+        DbgPrint(VDISK_DBG_PREFIX "VDiskLoadRegistry: unsupported BlockSize=%lu, fallback=%lu\n",
+            blockSize, VDISK_DEFAULT_BLOCK_SIZE);
         blockSize = VDISK_DEFAULT_BLOCK_SIZE;
     }
 
     if (diskMb == 0) {
+        DbgPrint(VDISK_DBG_PREFIX "VDiskLoadRegistry: DiskSize is zero, fallback=%lu MB\n",
+            VDISK_DEFAULT_DISK_MB);
         diskMb = VDISK_DEFAULT_DISK_MB;
     }
 
     VDiskSetSize(disk, (ULONG64)diskMb * VDISK_MB, blockSize);
+    DbgPrint(VDISK_DBG_PREFIX "VDiskLoadRegistry: final DiskBytes=%I64u BlockSize=%lu BlockCount=%I64u LastLba=%I64u\n",
+        disk->DiskBytes, disk->BytesPerBlock, disk->BlockCount, disk->LastLba);
     StorPortFreeRegistryBuffer(disk, buffer);
 }
 
@@ -90,27 +108,35 @@ VDiskStart(PVIRTUAL_DISK_EXTENSION disk)
 {
     ULONG status;
 
-    // Initialize stable identity data first, load the requested geometry, and
-    // allocate the RAM buffer that becomes the entire virtual disk surface.
+    DbgPrint(VDISK_DBG_PREFIX "VDiskStart: enter\n");
+
+    // 先に安定した識別情報を初期化し、要求されたジオメトリを読み込み、
+    // 仮想ディスク全体の実体になる RAM バッファを確保します。
     RtlStringCbCopyA((NTSTRSAFE_PSTR)disk->Serial, sizeof(disk->Serial), VDISK_DISK_SERIAL);
     RtlStringCbLengthA((STRSAFE_PCNZCH)disk->Serial, sizeof(disk->Serial), &disk->SerialLength);
     VDiskLoadRegistry(disk);
 
     status = StorPortAllocatePool(disk, (ULONG)disk->DiskBytes, VDISK_TAG_DISK, (PVOID*)&disk->Disk);
     if (status != STOR_STATUS_SUCCESS) {
+        DbgPrint(VDISK_DBG_PREFIX "VDiskStart: StorPortAllocatePool failed status=%lu DiskBytes=%I64u\n",
+            status, disk->DiskBytes);
         disk->Disk = NULL;
         return FALSE;
     }
 
     RtlZeroMemory(disk->Disk, (SIZE_T)disk->DiskBytes);
+    DbgPrint(VDISK_DBG_PREFIX "VDiskStart: success Disk=%p DiskBytes=%I64u BlockSize=%lu\n",
+        disk->Disk, disk->DiskBytes, disk->BytesPerBlock);
     return TRUE;
 }
 
 static VOID
 VDiskStop(PVIRTUAL_DISK_EXTENSION disk)
 {
-    // Release the backing store when Storport tears down the adapter instance.
-    // The disk is volatile, so no flush or persistence step is required.
+    DbgPrint(VDISK_DBG_PREFIX "VDiskStop: Disk=%p\n", disk->Disk);
+
+    // Storport がアダプターインスタンスを破棄するときに、バッキングストアを解放します。
+    // このディスクは揮発性なので、フラッシュや永続化の処理は不要です。
     if (disk->Disk != NULL) {
         StorPortFreePool(disk, disk->Disk);
         disk->Disk = NULL;
@@ -120,8 +146,8 @@ VDiskStop(PVIRTUAL_DISK_EXTENSION disk)
 static BOOLEAN
 VDiskIsValidRange(PVIRTUAL_DISK_EXTENSION disk, ULONG64 lba, ULONG blocks)
 {
-    // A zero-block transfer is valid in SCSI and should succeed without touching
-    // the backing buffer. Non-zero transfers must fit completely inside the disk.
+    // SCSI では 0 ブロック転送は有効で、バッキングバッファに触れず成功させます。
+    // 0 以外の転送は、要求範囲全体がディスク内に収まっている必要があります。
     return blocks == 0 || (lba < disk->BlockCount && blocks <= disk->BlockCount - lba);
 }
 
@@ -131,9 +157,11 @@ VDiskCopy(PVIRTUAL_DISK_EXTENSION disk, ULONG64 lba, ULONG blocks, PVOID buffer,
     ULONG64 offset;
     ULONG bytes;
 
-    // Translate the LBA range into a byte range and copy between the SRB data
-    // buffer and the RAM disk. Range checks happen before calculating the offset.
+    // LBA 範囲をバイト範囲へ変換し、SRB のデータバッファと RAM ディスクの間でコピーします。
+    // オフセット計算の前に範囲チェックを済ませます。
     if (buffer == NULL || !VDiskIsValidRange(disk, lba, blocks)) {
+        DbgPrint(VDISK_DBG_PREFIX "VDiskCopy: invalid %s lba=%I64u blocks=%lu buffer=%p BlockCount=%I64u\n",
+            write ? "WRITE" : "READ", lba, blocks, buffer, disk->BlockCount);
         return SRB_STATUS_ERROR;
     }
 
@@ -154,8 +182,8 @@ VDiskGetSrb(PSTORAGE_REQUEST_BLOCK srb, PVOID deviceExtension)
 {
     PVIRTUAL_DISK_SRB context;
 
-    // Storport provides per-request miniport context storage. Populate it with
-    // the decoded SRB fields that the command handlers need.
+    // Storport は要求ごとのミニポートコンテキスト領域を提供します。
+    // コマンドハンドラーが必要とする SRB フィールドを取り出して保存します。
     context = (PVIRTUAL_DISK_SRB)SrbGetMiniportContext(srb);
     RtlZeroMemory(context, sizeof(*context));
 
@@ -187,8 +215,8 @@ VDiskSetSense(PVIRTUAL_DISK_SRB srb, UCHAR* srbStatus)
         return;
     }
 
-    // For failed commands, return a simple fixed-format ILLEGAL REQUEST sense
-    // buffer so the port driver and class driver receive actionable error data.
+    // 失敗したコマンドには、固定形式の簡単な ILLEGAL REQUEST センスバッファを返します。
+    // これにより、ポートドライバーやクラスドライバーが扱えるエラー情報を受け取れます。
     sense = (PSENSE_DATA)SrbGetSenseInfoBuffer(srb->Srb);
     senseLength = SrbGetSenseInfoBufferLength(srb->Srb);
     if (sense == NULL || senseLength == 0) {
@@ -208,6 +236,8 @@ VDiskSetSense(PVIRTUAL_DISK_SRB srb, UCHAR* srbStatus)
 static VOID
 VDiskCompleteSrb(PVIRTUAL_DISK_SRB srb, UCHAR srbStatus)
 {
+    DbgPrint(VDISK_DBG_PREFIX "VDiskCompleteSrb: Function=0x%lx Op=0x%02x Status=0x%02x DataLength=%lu\n",
+        srb->Function, srb->Cdb != NULL ? srb->Cdb->AsByte[0] : 0, srbStatus, srb->DataLength);
     VDiskSetSense(srb, &srbStatus);
     SrbSetSrbStatus(srb->Srb, srbStatus);
     StorPortNotification(RequestComplete, srb->Device, srb->Srb);
@@ -225,8 +255,8 @@ VDiskParseReadWrite(PCDB cdb, ULONG64* lba, ULONG* blocks)
     *lba = 0;
     *blocks = 0;
 
-    // Extract the LBA and transfer length from every READ/WRITE/VERIFY CDB
-    // variant. Multi-byte SCSI fields are big-endian and must be byte-swapped.
+    // READ/WRITE/VERIFY の各 CDB 形式から LBA と転送ブロック数を取り出します。
+    // SCSI の複数バイトフィールドはビッグエンディアンなので、バイト順を変換します。
     switch (cdb->AsByte[0]) {
     case SCSIOP_READ6:
     case SCSIOP_WRITE6:
@@ -261,8 +291,8 @@ VDiskCopyOut(PUCHAR* buffer, ULONG* bufferSize, PVOID source, ULONG sourceSize, 
 {
     ULONG copySize;
 
-    // Append a response fragment without exceeding the caller's allocation
-    // length, updating both the current write pointer and the returned byte count.
+    // 呼び出し元の割り当て長を超えない範囲で応答断片を追加します。
+    // 現在の書き込み位置と、返却済みバイト数の両方を更新します。
     copySize = min(*bufferSize, sourceSize);
     if (copySize != 0) {
         StorPortCopyMemory(*buffer, source, copySize);
@@ -300,8 +330,8 @@ VDiskAddModePage(UCHAR pageCode, PUCHAR* buffer, ULONG* bufferSize, ULONG* pageS
     MODE_INFO_EXCEPTIONS exception;
 
     *pageSize = 0;
-    // Synthesize only the mode pages that Windows typically asks a disk for.
-    // Unsupported page codes simply leave pageSize at zero.
+    // Windows がディスクに対して通常問い合わせるモードページだけを生成します。
+    // 未対応のページコードでは pageSize を 0 のままにします。
     if (pageCode == MODE_PAGE_CACHING) {
         RtlZeroMemory(&caching, sizeof(caching));
         caching.PageCode = MODE_PAGE_CACHING;
@@ -337,8 +367,8 @@ VDiskRequestSense(PVIRTUAL_DISK_SRB srb)
     request = (CDB6_REQUEST_SENSE*)srb->Cdb->AsByte;
     RtlZeroMemory(&sense, sizeof(sense));
 
-    // This RAM disk does not keep deferred sense state, so explicit REQUEST SENSE
-    // returns NO SENSE in either fixed or descriptor format.
+    // この RAM ディスクは遅延センス状態を保持しないため、明示的な REQUEST SENSE には
+    // 固定形式でもディスクリプタ形式でも NO SENSE を返します。
     if (request->DescFormat) {
         sense.DescriptorData.ErrorCode = SCSI_SENSE_ERRORCODE_DESCRIPTOR_CURRENT;
         sense.DescriptorData.SenseKey = SCSI_SENSE_NO_SENSE;
@@ -364,8 +394,8 @@ VDiskInquiryStandard(PVIRTUAL_DISK_SRB srb, ULONG* returned)
 {
     PINQUIRYDATA inquiry;
 
-    // Return standard INQUIRY data identifying the device as a connected
-    // direct-access block device with the configured vendor/product strings.
+    // 標準 INQUIRY データを返し、このデバイスを接続済みの直接アクセス型ブロックデバイスとして示します。
+    // ベンダー名や製品名には設定済みの文字列を使います。
     *returned = INQUIRYDATABUFFERSIZE;
     if (srb->DataBuffer == NULL || srb->DataLength < INQUIRYDATABUFFERSIZE) {
         return SRB_STATUS_DATA_OVERRUN;
@@ -400,8 +430,8 @@ VDiskInquiryVpd(PVIRTUAL_DISK_SRB srb, ULONG* returned)
     page = NULL;
     pageSize = 0;
 
-    // Build the VPD pages used by Windows for discovery, stable identification,
-    // transfer limits, and block-device characteristics.
+    // Windows が検出、安定した識別、転送制限、ブロックデバイス特性の確認に使う
+    // VPD ページを組み立てます。
     switch (pageCode) {
     case VPD_SUPPORTED_PAGES:
         pageSize = FIELD_OFFSET(VPD_SUPPORTED_PAGES_PAGE, SupportedPageList) + 5;
@@ -508,8 +538,8 @@ VDiskInquiry(PVIRTUAL_DISK_SRB srb)
     UCHAR status;
 
     returned = 0;
-    // EVPD selects vital product data pages; otherwise only page zero is valid
-    // for a standard INQUIRY request.
+    // EVPD が指定されている場合は VPD ページを返します。
+    // それ以外の標準 INQUIRY では、ページ 0 だけが有効です。
     if (srb->Cdb->CDB6INQUIRY3.EnableVitalProductData) {
         status = VDiskInquiryVpd(srb, &returned);
     }
@@ -535,8 +565,8 @@ VDiskReadCapacity10(PVIRTUAL_DISK_SRB srb)
     blockSize = srb->Device->BytesPerBlock;
     returned = sizeof(READ_CAPACITY_DATA);
 
-    // READ CAPACITY(10) can only report a 32-bit last LBA. If the virtual disk is
-    // larger than that, return MAXULONG so callers can retry with READ CAPACITY(16).
+    // READ CAPACITY(10) は 32 ビットの最終 LBA しか返せません。
+    // 仮想ディスクがそれより大きい場合は MAXULONG を返し、呼び出し元に READ CAPACITY(16) を試させます。
     if (srb->DataLength < sizeof(READ_CAPACITY_DATA)) {
         VDiskSetTransferLength(srb, returned);
         return SRB_STATUS_DATA_OVERRUN;
@@ -563,8 +593,8 @@ VDiskReadCapacity16(PVIRTUAL_DISK_SRB srb)
 
     RtlZeroMemory(srb->DataBuffer, srb->DataLength);
     blockSize = srb->Device->BytesPerBlock;
-    // READ CAPACITY(16) carries a 64-bit last LBA, so it can report the full
-    // virtual disk size without truncation.
+    // READ CAPACITY(16) は 64 ビットの最終 LBA を持つため、
+    // 仮想ディスク全体のサイズを切り詰めずに返せます。
     REVERSE_BYTES_QUAD(&((PREAD_CAPACITY16_DATA)srb->DataBuffer)->LogicalBlockAddress,
         &srb->Device->LastLba);
     REVERSE_BYTES(&((PREAD_CAPACITY16_DATA)srb->DataBuffer)->BytesPerBlock, &blockSize);
@@ -596,8 +626,8 @@ VDiskModeSense6(PVIRTUAL_DISK_SRB srb)
     bufferSize -= sizeof(MODE_PARAMETER_HEADER);
     returned += sizeof(MODE_PARAMETER_HEADER);
 
-    // MODE_SENSE_RETURN_ALL concatenates each supported page after the 6-byte
-    // mode parameter header and grows ModeDataLength by the full page sizes.
+    // MODE_SENSE_RETURN_ALL では、6 バイトのモードパラメータヘッダーの後ろに
+    // 対応ページを連結し、ModeDataLength を各ページ全体のサイズ分だけ増やします。
     if (srb->Cdb->MODE_SENSE.PageCode == MODE_SENSE_RETURN_ALL) {
         VDiskAddModePage(MODE_PAGE_CACHING, &buffer, &bufferSize, &pageSize, &returned);
         header->ModeDataLength += (UCHAR)pageSize;
@@ -641,8 +671,8 @@ VDiskModeSense10(PVIRTUAL_DISK_SRB srb)
     bufferSize -= sizeof(MODE_PARAMETER_HEADER10);
     returned += sizeof(MODE_PARAMETER_HEADER10);
 
-    // MODE SENSE(10) uses a two-byte ModeDataLength field, so accumulate the
-    // final payload length locally and write it in big-endian form at the end.
+    // MODE SENSE(10) の ModeDataLength は 2 バイトなので、
+    // 最終的なペイロード長をローカルで積算し、最後にビッグエンディアン形式で書き込みます。
     if (srb->Cdb->MODE_SENSE.PageCode == MODE_SENSE_RETURN_ALL) {
         VDiskAddModePage(MODE_PAGE_CACHING, &buffer, &bufferSize, &pageSize, &returned);
         modeDataSize += pageSize;
@@ -667,9 +697,10 @@ VDiskReadWrite(PVIRTUAL_DISK_SRB srb, BOOLEAN write)
     ULONG64 lba;
     ULONG blocks;
 
-    // After the CDB is decoded, all READ and WRITE variants share the same
-    // backing-buffer copy implementation.
+    // CDB を解析した後は、READ/WRITE の各形式で同じバッキングバッファコピー処理を使います。
     VDiskParseReadWrite(srb->Cdb, &lba, &blocks);
+    DbgPrint(VDISK_DBG_PREFIX "VDiskReadWrite: %s Op=0x%02x Lba=%I64u Blocks=%lu DataLength=%lu\n",
+        write ? "WRITE" : "READ", srb->Cdb->AsByte[0], lba, blocks, srb->DataLength);
     return VDiskCopy(srb->Device, lba, blocks, srb->DataBuffer, write);
 }
 
@@ -680,8 +711,10 @@ VDiskVerify(PVIRTUAL_DISK_SRB srb)
     ULONG blocks;
 
     VDiskParseReadWrite(srb->Cdb, &lba, &blocks);
-    // VERIFY checks that the requested LBA range exists. No data is transferred,
-    // so the reported transfer length is zero.
+    DbgPrint(VDISK_DBG_PREFIX "VDiskVerify: Op=0x%02x Lba=%I64u Blocks=%lu\n",
+        srb->Cdb->AsByte[0], lba, blocks);
+    // VERIFY は要求された LBA 範囲が存在するかだけを確認します。
+    // データ転送は行わないため、報告する転送長は 0 です。
     VDiskSetTransferLength(srb, 0);
     return VDiskIsValidRange(srb->Device, lba, blocks) ? SRB_STATUS_SUCCESS : SRB_STATUS_ERROR;
 }
@@ -689,8 +722,11 @@ VDiskVerify(PVIRTUAL_DISK_SRB srb)
 static UCHAR
 VDiskHandleScsi(PVIRTUAL_DISK_SRB srb)
 {
-    // Dispatch SCSI operation codes to the small set of commands needed for a
-    // functional virtual direct-access disk.
+    DbgPrint(VDISK_DBG_PREFIX "VDiskHandleScsi: Op=0x%02x Target=%lu Lun=%lu DataLength=%lu\n",
+        srb->Cdb->CDB6GENERIC.OperationCode, srb->Target, srb->Lun, srb->DataLength);
+
+    // SCSI オペレーションコードを、仮想の直接アクセスディスクとして動作するために必要な
+    // 最小限のコマンドハンドラーへ振り分けます。
     switch (srb->Cdb->CDB6GENERIC.OperationCode) {
     case SCSIOP_TEST_UNIT_READY:
         return SRB_STATUS_SUCCESS;
@@ -735,8 +771,8 @@ VDiskHandlePnp(PVIRTUAL_DISK_SRB srb)
     STOR_PNP_ACTION action;
     PUCHAR buffer;
 
-    // PnP metadata can arrive through SRBEX data or through the legacy PnP SRB
-    // layout. Decode both forms so the rest of the handler is format-neutral.
+    // PnP メタデータは SRBEX データ、または従来の PnP SRB レイアウトで届く可能性があります。
+    // どちらの形式もここで読み取り、以降の処理を形式に依存しない形にします。
     if (srb->PnpData != NULL) {
         flags = srb->PnpData->SrbPnPFlags;
         action = srb->PnpData->PnPAction;
@@ -747,10 +783,13 @@ VDiskHandlePnp(PVIRTUAL_DISK_SRB srb)
         action = pnp->PnPAction;
     }
 
+    DbgPrint(VDISK_DBG_PREFIX "VDiskHandlePnp: Action=%lu Flags=0x%lx DataLength=%lu\n",
+        action, flags, srb->DataLength);
+
     switch (action) {
     case StorQueryCapabilities:
-        // The device has no physical media or user-facing eject workflow, so mark
-        // it as silent-install capable and safe for surprise removal.
+        // このデバイスには物理メディアやユーザー操作の取り出し手順がないため、
+        // サイレントインストール可能かつサプライズリムーブ可能として扱います。
         if ((flags & SRB_PNP_FLAGS_ADAPTER_REQUEST) != 0 || srb->DataBuffer == NULL) {
             return SRB_STATUS_INVALID_REQUEST;
         }
@@ -791,10 +830,15 @@ ULONG
 DriverEntry(PVOID DriverObject, PVOID RegistryPath)
 {
     HW_INITIALIZATION_DATA init;
+    ULONG status;
 
-    // Validate the OS version, then describe this virtual miniport to Storport
-    // by filling in every callback and capability field used by the driver.
+    DbgPrint(VDISK_DBG_PREFIX "DriverEntry: enter DriverObject=%p RegistryPath=%p\n",
+        DriverObject, RegistryPath);
+
+    // OS バージョンを確認してから、このドライバーが使うコールバックと機能フィールドを埋め、
+    // 仮想ミニポートとして Storport に登録します。
     if (!VDiskIsSupportedOs()) {
+        DbgPrint(VDISK_DBG_PREFIX "DriverEntry: unsupported OS\n");
         return STOR_STATUS_UNSUPPORTED_VERSION;
     }
 
@@ -825,7 +869,9 @@ DriverEntry(PVOID DriverObject, PVOID RegistryPath)
     init.DeviceExtensionSize = sizeof(VIRTUAL_DISK_EXTENSION);
     init.SrbExtensionSize = sizeof(VIRTUAL_DISK_SRB);
 
-    return StorPortInitialize(DriverObject, RegistryPath, &init, NULL);
+    status = StorPortInitialize(DriverObject, RegistryPath, &init, NULL);
+    DbgPrint(VDISK_DBG_PREFIX "DriverEntry: StorPortInitialize status=%lu\n", status);
+    return status;
 }
 
 ULONG
@@ -839,12 +885,15 @@ VDiskHwFindAdapter(PVOID DeviceExtension, PVOID HwContext, PVOID BusInformation,
     UNREFERENCED_PARAMETER(ArgumentString);
     UNREFERENCED_PARAMETER(Reserved3);
 
+    DbgPrint(VDISK_DBG_PREFIX "VDiskHwFindAdapter: enter DeviceExtension=%p\n", DeviceExtension);
+
     if (!VDiskStart((PVIRTUAL_DISK_EXTENSION)DeviceExtension)) {
+        DbgPrint(VDISK_DBG_PREFIX "VDiskHwFindAdapter: VDiskStart failed\n");
         return SP_RETURN_ERROR;
     }
 
-    // Expose a single virtual bus with one target and one LUN. The limits here
-    // must match the backing buffer and the SCSI responses generated above.
+    // 1 つのターゲットと 1 つの LUN を持つ単一の仮想バスとして公開します。
+    // ここで指定する制限値は、バッキングバッファや上で生成する SCSI 応答と一致している必要があります。
     PortInfo->MaximumTransferLength = VDISK_MAX_TRANSFER_SIZE;
     PortInfo->NumberOfPhysicalBreaks = VDISK_MAX_TRANSFER_PAGES;
     PortInfo->AlignmentMask = FILE_LONG_ALIGNMENT;
@@ -868,6 +917,8 @@ VDiskHwFindAdapter(PVOID DeviceExtension, PVOID HwContext, PVOID BusInformation,
     PortInfo->Dma64BitAddresses = SCSI_DMA64_MINIPORT_FULL64BIT_SUPPORTED;
     PortInfo->RequestedDumpBufferSize = 0;
     PortInfo->FeatureSupport = 0;
+    DbgPrint(VDISK_DBG_PREFIX "VDiskHwFindAdapter: found MaxTransfer=%lu Luns=%lu MaxIO=%lu\n",
+        PortInfo->MaximumTransferLength, PortInfo->MaximumNumberOfLogicalUnits, PortInfo->MaxNumberOfIO);
     return SP_RETURN_FOUND;
 }
 
@@ -877,11 +928,13 @@ VDiskHwInitialize(PVOID DeviceExtension)
     PERF_CONFIGURATION_DATA query;
     PERF_CONFIGURATION_DATA set;
 
+    DbgPrint(VDISK_DBG_PREFIX "VDiskHwInitialize: enter DeviceExtension=%p\n", DeviceExtension);
+
     RtlZeroMemory(&query, sizeof(query));
     query.Version = STOR_PERF_VERSION_5;
     query.Size = sizeof(query);
-    // Query Storport for supported performance features and enable only the
-    // flags that this OS reports as available.
+    // Storport に対応しているパフォーマンス機能を問い合わせ、
+    // この OS が利用可能と返したフラグだけを有効にします。
     if (StorPortInitializePerfOpts(DeviceExtension, TRUE, &query) == STOR_STATUS_SUCCESS) {
         RtlZeroMemory(&set, sizeof(set));
         set.Version = STOR_PERF_VERSION_5;
@@ -900,9 +953,12 @@ VDiskHwInitialize(PVOID DeviceExtension)
             set.Flags |= STOR_PERF_DPC_REDIRECTION;
         }
         StorPortInitializePerfOpts(DeviceExtension, FALSE, &set);
+        DbgPrint(VDISK_DBG_PREFIX "VDiskHwInitialize: perf flags enabled=0x%lx channels=%lu\n",
+            set.Flags, set.ConcurrentChannels);
     }
 
     StorPortEnablePassiveInitialization(DeviceExtension, VDiskHwPassiveInitialize);
+    DbgPrint(VDISK_DBG_PREFIX "VDiskHwInitialize: passive initialization enabled\n");
     return TRUE;
 }
 
@@ -912,13 +968,15 @@ VDiskHwPassiveInitialize(PVOID DeviceExtension)
     PVIRTUAL_DISK_EXTENSION disk;
 
     disk = (PVIRTUAL_DISK_EXTENSION)DeviceExtension;
-    // Device objects are retrieved during passive initialization, where it is
-    // safe to touch objects that should not be queried at higher IRQL.
+    // デバイスオブジェクトは passive 初期化中に取得します。
+    // 高い IRQL では触れるべきでないオブジェクトも、この段階なら安全に参照できます。
     StorPortGetDeviceObjects(disk, (PVOID*)&disk->Fdo, (PVOID*)&disk->Pdo,
         (PVOID*)&disk->LowerDevice);
     if (disk->Fdo != NULL) {
         disk->Driver = disk->Fdo->DriverObject;
     }
+    DbgPrint(VDISK_DBG_PREFIX "VDiskHwPassiveInitialize: Fdo=%p Pdo=%p Lower=%p Driver=%p\n",
+        disk->Fdo, disk->Pdo, disk->LowerDevice, disk->Driver);
     return TRUE;
 }
 
@@ -929,8 +987,10 @@ VDiskHwStartIo(PVOID DeviceExtension, PSCSI_REQUEST_BLOCK Srb)
     UCHAR status;
 
     srb = VDiskGetSrb((PSTORAGE_REQUEST_BLOCK)Srb, DeviceExtension);
-    // Route each SRB function to its handler. All currently implemented paths
-    // complete synchronously unless a handler explicitly returns PENDING.
+    DbgPrint(VDISK_DBG_PREFIX "VDiskHwStartIo: Function=0x%lx Target=%lu Lun=%lu DataLength=%lu\n",
+        srb->Function, srb->Target, srb->Lun, srb->DataLength);
+    // SRB 関数ごとに対応するハンドラーへ振り分けます。
+    // 現在実装されている経路は、ハンドラーが明示的に PENDING を返さない限り同期的に完了します。
     switch (srb->Function) {
     case SRB_FUNCTION_EXECUTE_SCSI:
         status = VDiskHandleScsi(srb);
@@ -970,8 +1030,9 @@ VDiskHwAdapterControl(PVOID DeviceExtension, SCSI_ADAPTER_CONTROL_TYPE ControlTy
     PSCSI_SUPPORTED_CONTROL_TYPE_LIST list;
 
     UNREFERENCED_PARAMETER(DeviceExtension);
-    // Report which adapter-level control operations this miniport accepts, then
-    // acknowledge stop/restart notifications without additional state changes.
+    DbgPrint(VDISK_DBG_PREFIX "VDiskHwAdapterControl: ControlType=%lu\n", ControlType);
+    // このミニポートが受け付けるアダプター単位の制御操作を報告します。
+    // 停止や再開の通知は追加の状態変更なしで成功として扱います。
     switch (ControlType) {
     case ScsiQuerySupportedControlTypes:
         list = (PSCSI_SUPPORTED_CONTROL_TYPE_LIST)Parameters;
@@ -994,8 +1055,10 @@ VDiskHwAdapterControl(PVOID DeviceExtension, SCSI_ADAPTER_CONTROL_TYPE ControlTy
 VOID
 VDiskHwFreeAdapterResources(PVOID DeviceExtension)
 {
-    // Storport calls this when adapter resources are being released; free the
-    // volatile backing store owned by the device extension.
+    DbgPrint(VDISK_DBG_PREFIX "VDiskHwFreeAdapterResources: DeviceExtension=%p\n", DeviceExtension);
+
+    // アダプターリソースが解放されるときに Storport から呼び出されます。
+    // デバイス拡張が所有する揮発性のバッキングストアを解放します。
     VDiskStop((PVIRTUAL_DISK_EXTENSION)DeviceExtension);
 }
 
@@ -1004,8 +1067,9 @@ VDiskHwProcessServiceRequest(PVOID DeviceExtension, PVOID Irp)
 {
     PIRP irp;
 
-    // This sample does not implement private service IRPs. Complete the request
-    // explicitly as unsupported so callers are not left waiting.
+    // このサンプルではプライベートサービス IRP を実装していません。
+    // 呼び出し元を待たせないよう、未対応として明示的に完了します。
+    DbgPrint(VDISK_DBG_PREFIX "VDiskHwProcessServiceRequest: unsupported Irp=%p\n", Irp);
     irp = (PIRP)Irp;
     irp->IoStatus.Information = 0;
     irp->IoStatus.Status = STATUS_NOT_SUPPORTED;
@@ -1024,8 +1088,9 @@ VDiskHwUnitControl(PVOID DeviceExtension, SCSI_UNIT_CONTROL_TYPE ControlType, PV
     PSCSI_SUPPORTED_CONTROL_TYPE_LIST list;
 
     UNREFERENCED_PARAMETER(DeviceExtension);
-    // Unit-level start, power, and removal notifications do not require extra
-    // per-LUN state for this one-LUN RAM disk, so acknowledge the supported ones.
+    DbgPrint(VDISK_DBG_PREFIX "VDiskHwUnitControl: ControlType=%lu\n", ControlType);
+    // この 1 LUN の RAM ディスクでは、ユニット単位の開始、電源、削除通知に
+    // 追加の LUN 別状態は不要です。対応している通知は成功として返します。
     switch (ControlType) {
     case ScsiQuerySupportedUnitControlTypes:
         list = (PSCSI_SUPPORTED_CONTROL_TYPE_LIST)Parameters;
@@ -1056,8 +1121,10 @@ VDiskHwUnitControl(PVOID DeviceExtension, SCSI_UNIT_CONTROL_TYPE ControlType, PV
 VOID
 VDiskHwTracingEnabled(PVOID DeviceExtension, BOOLEAN Enabled)
 {
-    // No ETW tracing state is allocated by this miniport, so the notification is
-    // intentionally consumed without side effects.
+    DbgPrint(VDISK_DBG_PREFIX "VDiskHwTracingEnabled: Enabled=%u\n", Enabled);
+
+    // このミニポートでは ETW トレース状態を割り当てないため、
+    // 通知は副作用なしで受け取るだけにします。
     UNREFERENCED_PARAMETER(DeviceExtension);
     UNREFERENCED_PARAMETER(Enabled);
 }
@@ -1065,6 +1132,8 @@ VDiskHwTracingEnabled(PVOID DeviceExtension, BOOLEAN Enabled)
 VOID
 VDiskHwCleanupTracing(PVOID DeviceExtension)
 {
-    // Matching cleanup hook for tracing. There are no tracing resources to free.
+    DbgPrint(VDISK_DBG_PREFIX "VDiskHwCleanupTracing: DeviceExtension=%p\n", DeviceExtension);
+
+    // トレース用の対応するクリーンアップフックです。解放すべきトレースリソースはありません。
     UNREFERENCED_PARAMETER(DeviceExtension);
 }

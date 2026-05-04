@@ -23,32 +23,31 @@
 #define VDISK_TAG_DISK            (ULONG)'DCPS'
 #define VDISK_TAG_VPD             (ULONG)'VCPS'
 
-// Per-adapter state allocated by Storport for this virtual miniport.
-// The extension owns the in-memory disk buffer and the geometry values that are
-// reported back through SCSI capacity and inquiry-style commands.
+// Storport がこの仮想ミニポート用に割り当てる、アダプター単位の状態です。
+// この拡張領域はメモリ上のディスクバッファと、SCSI の容量取得や INQUIRY 系
+// コマンドで返すジオメトリ情報を保持します。
 typedef struct _VIRTUAL_DISK_EXTENSION {
     PDEVICE_OBJECT Fdo;
     PDEVICE_OBJECT Pdo;
     PDEVICE_OBJECT LowerDevice;
     PDRIVER_OBJECT Driver;
 
-    // Identification fields returned by INQUIRY/VPD, plus the RAM buffer that
-    // backs all READ and WRITE commands.
+    // INQUIRY/VPD で返す識別情報と、READ/WRITE の実体になる RAM バッファです。
     UCHAR Serial[VDISK_SERIAL_SIZE];
     SIZE_T SerialLength;
     PUCHAR Disk;
 
-    // LBA geometry used by SCSI commands. LastLba is cached because capacity
-    // responses return the final usable block, not the total block count.
+    // SCSI コマンドで使う LBA ジオメトリです。容量応答では総ブロック数ではなく
+    // 最後に使用可能なブロック番号を返すため、LastLba を保持しておきます。
     ULONG64 DiskBytes;
     ULONG BytesPerBlock;
     ULONG64 BlockCount;
     ULONG64 LastLba;
 } VIRTUAL_DISK_EXTENSION, * PVIRTUAL_DISK_EXTENSION;
 
-// Per-request context stored in the SRB miniport context area.
-// It normalizes access to SRB fields so the command handlers do not repeatedly
-// call the SRB helper APIs.
+// SRB のミニポートコンテキスト領域に保存する、要求単位の情報です。
+// コマンドハンドラーが SRB ヘルパー API を何度も呼ばずに済むよう、
+// 必要なフィールドへのアクセスをここでそろえます。
 typedef struct _VIRTUAL_DISK_SRB {
     PVIRTUAL_DISK_EXTENSION Device;
     PSTORAGE_REQUEST_BLOCK Srb;
@@ -63,8 +62,8 @@ typedef struct _VIRTUAL_DISK_SRB {
 
 EXTERN_C_START
 
-// Storport miniport entry point and callback declarations registered from
-// DriverEntry.
+// DriverEntry から Storport に登録するミニポートのエントリポイントと
+// コールバック宣言です。
 sp_DRIVER_INITIALIZE DriverEntry;
 HW_INITIALIZE VDiskHwInitialize;
 HW_PASSIVE_INITIALIZE_ROUTINE VDiskHwPassiveInitialize;
